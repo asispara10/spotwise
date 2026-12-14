@@ -1,0 +1,6 @@
+{
+  "name": "SpotWise",
+  "description": "AI-assisted business location and market opportunity analysis system powered by OpenStreetMap Overpass data, transparent weighted scoring, interactive geospatial mapping, and PDF reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
