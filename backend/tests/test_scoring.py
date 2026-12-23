@@ -72,7 +72,7 @@ class TestSpotWiseBackend(unittest.TestCase):
             all_amenities=amenities,
             data_source="OSM Regional Snapshot (Offline Fallback)",
         )
-        self.assertIn("successProbability", analysis["scores"])
+        self.assertIn("suitabilityScore", analysis["scores"])
         self.assertEqual(len(analysis["formulaBreakdown"]), 4)
         self.assertEqual(len(analysis["alternatives"]), 4)
 

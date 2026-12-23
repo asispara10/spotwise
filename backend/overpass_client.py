@@ -35,7 +35,7 @@ CURRENCY_TO_NPR = {
 BUSINESS_CATALOG: Dict[str, Dict[str, Any]] = {
     "cafe": {
         "label": "Coffee Shop / Cafe",
-        "osmFilters": ['["amenity"~"cafe|coffee_shop"]', '["shop"="coffee"]'],
+        "osmFilters": ['["amenity"~"^(cafe|coffee_shop)$"]'],
         "minBudgetNpr": 800000,
         "optimalBudgetNpr": 2200000,
         "baseTrend": 78.0,
@@ -143,6 +143,15 @@ CUSTOMER_GROUPS = [
 ]
 
 CURATED_PRESETS = [
+    {
+        "label": "Birtamode, Jhapa — Café",
+        "businessType": "cafe",
+        "targetArea": "Birtamode, Jhapa, Nepal",
+        "radiusM": 500,
+        "budget": 1800000,
+        "currency": "NPR",
+        "targetCustomer": "mixed",
+    },
     {
         "label": "Thamel, Kathmandu — Coffee Shop",
         "businessType": "cafe",
@@ -280,7 +289,7 @@ def _matches_competitor(tags: Dict[str, Any], business_type: str) -> bool:
     healthcare = str(tags.get("healthcare", "")).lower()
 
     if business_type == "cafe":
-        return amenity in ("cafe", "coffee_shop") or shop == "coffee"
+        return amenity in ("cafe", "coffee_shop")
     if business_type == "restaurant":
         return amenity in ("restaurant", "fast_food")
     if business_type == "pharmacy":
@@ -362,6 +371,9 @@ def fetch_osm_pois(
             if not isinstance(raw, dict):
                 failures.append(f"{host}: response was not a JSON object")
                 continue
+            if raw.get("remark"):
+                failures.append(f"{host}: incomplete Overpass response")
+                continue
             elements = raw.get("elements")
             if not isinstance(elements, list):
                 failures.append(f"{host}: response did not contain an elements list")
@@ -396,7 +408,7 @@ def fetch_osm_pois(
                             "category": business_type,
                             "lat": round(coords[0], 6),
                             "lon": round(coords[1], 6),
-                            "tags": {k: str(v) for k, v in list(tags.items())[:5]},
+                            "tags": {k: str(v) for k, v in tags.items()},
                         }
                     )
                 else:
@@ -405,6 +417,7 @@ def fetch_osm_pois(
                         "id": el_id,
                         "name": name,
                         "category": cat,
+                        "tags": tags,
                         "lat": round(coords[0], 6),
                         "lon": round(coords[1], 6),
                     }
@@ -417,7 +430,7 @@ def fetch_osm_pois(
                         amenity
                     )
 
-            source = "OpenStreetMap Overpass API (Live)"
+            source = f"OpenStreetMap Overpass API (Live) · {host}"
             if not competitors and not amenities:
                 source += " - No mapped features returned"
             return competitors, amenities, source

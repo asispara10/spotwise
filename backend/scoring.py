@@ -45,6 +45,25 @@ def _clamp(value: float, low: float = 0.0, high: float = 100.0) -> float:
     return max(low, min(high, value))
 
 
+MIN_LOCAL_FEATURES = 3
+
+
+def enough_evidence(demand, competition):
+    # An explicit coverage floor, not a statistically established sample size.
+    return (demand["totalAmenities"] > 0 and
+            demand["totalAmenities"] + competition["competitorCount"] >= MIN_LOCAL_FEATURES)
+
+
+def require_evidence(demand, competition, radius):
+    if not enough_evidence(demand, competition):
+        raise ValueError(
+            f"Insufficient map evidence within {radius} m. Found {demand['totalAmenities']} "
+            f"demand indicators and {competition['competitorCount']} competitors. "
+            f"At least {MIN_LOCAL_FEATURES} mapped places including a demand indicator are required. "
+            "Check the pin or map coverage. No score was saved."
+        )
+
+
 def _filter_within_radius(
     items: List[Dict[str, Any]],
     center_lat: float,
@@ -52,17 +71,21 @@ def _filter_within_radius(
     radius_m: float,
 ) -> List[Dict[str, Any]]:
     frame = pd.DataFrame(items)
-    if frame.empty:
+    if frame.empty or not {"lat", "lon"} <= set(frame.columns):
         return []
 
     frame["lat"] = pd.to_numeric(frame["lat"], errors="coerce")
     frame["lon"] = pd.to_numeric(frame["lon"], errors="coerce")
-    frame = frame.dropna(subset=["lat", "lon"]).copy()
+    frame = frame.loc[frame["lat"].between(-90, 90) & frame["lon"].between(-180, 180)].copy()
+    if frame.empty:
+        return []
+    if "id" in frame:
+        frame = frame.loc[frame["id"].isna() | ~frame["id"].duplicated()].copy()
     frame["distanceM"] = frame.apply(
         lambda row: haversine_m(center_lat, center_lon, row["lat"], row["lon"]), axis=1
     )
     frame = frame.loc[frame["distanceM"] <= radius_m].sort_values("distanceM")
-    records = frame.to_dict(orient="records")
+    records = frame.astype(object).where(frame.notna(), None).to_dict(orient="records")
     for record in records:
         record["distanceM"] = round(float(record["distanceM"]))
     return records
@@ -168,7 +191,7 @@ def compute_competition_score(
     count = len(local)
 
     if count == 0:
-        return 88.0, 12.0, {
+        return 50.0, 50.0, {  # Neutral when map coverage cannot establish absence.
             "competitorCount": 0,
             "nearestDistanceM": None,
             "avgDistanceM": None,
@@ -257,12 +280,12 @@ def compute_trend_score(
     return round(_clamp(shrinkage, 25.0, 95.0), 1)
 
 
-def _derive_verdict(probability: float) -> str:
-    if probability >= 72.0:
+def _derive_verdict(score: float) -> str:
+    if score >= 72.0:
         return "High Potential"
-    if probability >= 54.0:
+    if score >= 54.0:
         return "Moderate Potential"
-    return "High Risk / Saturated"
+    return "Lower suitability"
 
 
 def _build_insights(
@@ -284,7 +307,7 @@ def _build_insights(
 
     if demand_score >= 70:
         insights.append(
-            f"Strong foot-traffic demand indicators ({inst} schools/hospitals and {transit} transit nodes) align well with {target_customer_label.lower()}."
+            f"Many mapped demand indicators ({inst} schools/hospitals and {transit} transit nodes) align well with {target_customer_label.lower()}."
         )
     elif demand_score >= 48:
         insights.append(
@@ -297,7 +320,7 @@ def _build_insights(
 
     if comp_count == 0:
         insights.append(
-            f"No direct {business_label.lower()} competitors mapped within the target radius, signaling an untapped niche or low retail clustering."
+            f"No direct {business_label.lower()} competitors mapped within the target radius, so check local coverage before assuming low competition."
         )
     elif competition_intensity >= 68:
         insights.append(
@@ -305,7 +328,7 @@ def _build_insights(
         )
     else:
         insights.append(
-            f"Manageable competitive presence ({comp_count} rivals, nearest at {nearest} m) indicates validated demand without severe market saturation."
+            f"Manageable competitive presence ({comp_count} rivals, nearest at {nearest} m) needs field verification."
         )
 
     if budget_score < 60:
@@ -335,7 +358,7 @@ def recommend_alternatives(
     currency: str,
     business_type: str,
     target_customer: str,
-    target_probability: float,
+    target_score: float,
 ) -> List[Dict[str, Any]]:
     """Scan 8 directional sub-zones around the target site and rank top alternative locations."""
     directions = [
@@ -366,6 +389,8 @@ def recommend_alternatives(
         c_fav, c_int, c_meta = compute_competition_score(
             all_competitors, cand_lat, cand_lon, sub_radius_m
         )
+        if not enough_evidence(d_meta, c_meta):
+            continue
         b_score, _ = compute_budget_score(
             budget, currency, business_type, d_meta["commercialCount"]
         )
@@ -373,17 +398,17 @@ def recommend_alternatives(
             business_type, target_customer, d_score, c_meta["competitorCount"]
         )
 
-        prob = round(
+        sector_score = round(
             WEIGHTS["demand"] * d_score
             + WEIGHTS["competition"] * c_fav
             + WEIGHTS["budget"] * b_score
             + WEIGHTS["trend"] * t_score,
             1,
         )
-        delta = round(prob - target_probability, 1)
+        delta = round(sector_score - target_score, 1)
 
         if delta > 0:
-            reason = f"+{delta:.1f}% higher score ({d_meta['totalAmenities']} demand drivers, {c_meta['competitorCount']} rivals)"
+            reason = f"+{delta:.1f} points ({d_meta['totalAmenities']} demand drivers, {c_meta['competitorCount']} rivals)"
         else:
             reason = f"{d_meta['totalAmenities']} demand drivers with {c_meta['competitorCount']} nearby rivals"
 
@@ -397,16 +422,16 @@ def recommend_alternatives(
                 "demandScore": d_score,
                 "competitionScore": c_fav,
                 "competitionIntensity": c_int,
-                "successProbability": prob,
+                "suitabilityScore": sector_score,
                 "deltaFromTarget": delta,
                 "competitorCount": c_meta["competitorCount"],
                 "amenityCount": d_meta["totalAmenities"],
-                "verdict": _derive_verdict(prob),
+                "verdict": _derive_verdict(sector_score),
                 "reason": reason,
             }
         )
 
-    candidates.sort(key=lambda item: (item["successProbability"], -item["competitionIntensity"]), reverse=True)
+    candidates.sort(key=lambda item: (item["suitabilityScore"], -item["competitionIntensity"]), reverse=True)
     return candidates[:4]
 
 
@@ -425,6 +450,7 @@ def run_location_analysis(
     all_competitors: List[Dict[str, Any]],
     all_amenities: List[Dict[str, Any]],
     data_source: str,
+    model=None,
 ) -> Dict[str, Any]:
     """Execute complete SpotWise scoring pipeline and assemble structured output."""
     biz = BUSINESS_CATALOG.get(business_type, BUSINESS_CATALOG["cafe"])
@@ -435,6 +461,7 @@ def run_location_analysis(
     competition_score, competition_intensity, comp_meta = compute_competition_score(
         all_competitors, lat, lon, float(radius_m)
     )
+    require_evidence(demand_meta, comp_meta, radius_m)
     budget_score, budget_meta = compute_budget_score(
         budget, currency, business_type, demand_meta["commercialCount"]
     )
@@ -442,14 +469,23 @@ def run_location_analysis(
         business_type, target_customer, demand_score, comp_meta["competitorCount"]
     )
 
-    success_probability = round(
+    suitability_score = round(
         WEIGHTS["demand"] * demand_score
         + WEIGHTS["competition"] * competition_score
         + WEIGHTS["budget"] * budget_score
         + WEIGHTS["trend"] * trend_score,
         1,
     )
-    verdict = _derive_verdict(success_probability)
+    method = "Weighted baseline"
+    if model is not None:
+        from backend.study import predict, features, RADIUS
+        if (business_type, radius_m, target_customer) != ("cafe", RADIUS, "mixed"):
+            raise ValueError("The café model requires the study profile.")
+        suitability_score = predict(model, features(demand_meta, comp_meta), lat, lon)
+        method = "Birtamode café · Ridge"
+    verdict = _derive_verdict(suitability_score)
+    if model:
+        verdict = "Estimated expert rating"
 
     formula_breakdown = [
         {
@@ -481,7 +517,7 @@ def run_location_analysis(
             "detail": f"{budget_meta['tier']} against local commercial benchmark",
         },
         {
-            "factor": "Sector Trend & Customer Fit",
+            "factor": "Sector & Customer Fit",
             "weight": WEIGHTS["trend"],
             "rawScore": trend_score,
             "weightedPoints": round(WEIGHTS["trend"] * trend_score, 1),
@@ -489,7 +525,8 @@ def run_location_analysis(
         },
     ]
 
-    alternatives = recommend_alternatives(
+    # A directional offset is not a verified Birtamode site. Never mix scoring methods.
+    alternatives = [] if model else recommend_alternatives(
         lat,
         lon,
         float(radius_m),
@@ -499,7 +536,7 @@ def run_location_analysis(
         currency,
         business_type,
         target_customer,
-        success_probability,
+        suitability_score,
     )
 
     insights = _build_insights(
@@ -532,7 +569,7 @@ def run_location_analysis(
             "competitionIntensity": competition_intensity,
             "budgetScore": budget_score,
             "trendScore": trend_score,
-            "successProbability": success_probability,
+            "suitabilityScore": suitability_score,
         },
         "verdict": verdict,
         "dataSource": data_source,
@@ -553,9 +590,12 @@ def run_location_analysis(
             "recommendedMinNpr": budget_meta["recommendedMinNpr"],
             "recommendedOptimalNpr": budget_meta["recommendedOptimalNpr"],
         },
-        "formulaBreakdown": formula_breakdown,
+        "scoreMethod": method,
+        "modelInfo": {k: model[k] for k in ("trained", "mae", "baseline_mae", "n")} if model else None,
+        "formulaBreakdown": [] if model else formula_breakdown,
+        "snapshot": {"competitors": all_competitors, "amenities": all_amenities},
         "insights": insights,
-        "competitors": comp_meta["localCompetitors"][:40],
-        "amenities": demand_meta["localAmenities"][:60],
+        "competitors": comp_meta["localCompetitors"],
+        "amenities": demand_meta["localAmenities"],
         "alternatives": alternatives,
     }

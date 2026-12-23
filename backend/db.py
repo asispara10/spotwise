@@ -60,6 +60,12 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
             )
             """
         )
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS map_snapshots (
+                analysis_id TEXT PRIMARY KEY REFERENCES analyses(id) ON DELETE CASCADE,
+                snapshot_json TEXT NOT NULL
+            )
+        """)
         columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(analyses)").fetchall()
         }
@@ -85,7 +91,8 @@ def save_analysis(
     created_at = record.get("createdAt") or datetime.now(timezone.utc).isoformat()
     record_to_store = dict(record)
     record_to_store["createdAt"] = created_at
-    payload_json = json.dumps(record_to_store)
+    snapshot = record_to_store.pop("snapshot", None)
+    payload_json = json.dumps(record_to_store, allow_nan=False)
 
     with get_connection(db_path) as conn:
         conn.execute(
@@ -115,7 +122,7 @@ def save_analysis(
                 float(record_to_store["scores"]["competitionIntensity"]),
                 float(record_to_store["scores"]["budgetScore"]),
                 float(record_to_store["scores"]["trendScore"]),
-                float(record_to_store["scores"]["successProbability"]),
+                float(record_to_store["scores"]["suitabilityScore"]),
                 record_to_store["verdict"],
                 record_to_store["dataSource"],
                 payload_json,
@@ -123,7 +130,17 @@ def save_analysis(
                 created_at,
             ),
         )
+        if snapshot is not None:
+            conn.execute("INSERT INTO map_snapshots VALUES (?, ?)",
+                         (record["id"], json.dumps(snapshot, allow_nan=False)))
     return record_to_store
+
+
+def get_snapshot(analysis_id, db_path=DEFAULT_DB_PATH):
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT snapshot_json FROM map_snapshots WHERE analysis_id=?",
+                           (analysis_id,)).fetchone()
+    return json.loads(row[0]) if row else None
 
 
 def list_analyses(
@@ -138,7 +155,8 @@ def list_analyses(
             radius_m, budget, currency, target_customer,
             latitude, longitude, demand_score, competition_score,
             competition_intensity, budget_score, trend_score,
-            success_probability, verdict, data_source, created_at
+            success_probability, verdict, data_source, created_at,
+            json_extract(payload_json, '$.scoreMethod') AS method
         FROM analyses
         WHERE 1=1
     """
@@ -159,6 +177,7 @@ def list_analyses(
     return [
         {
             "id": row["id"],
+            "scoreMethod": row["method"] or "Legacy weighted baseline",
             "businessType": row["business_type"],
             "businessLabel": row["business_label"],
             "targetArea": row["target_area"],
@@ -174,7 +193,7 @@ def list_analyses(
                 "competitionIntensity": row["competition_intensity"],
                 "budgetScore": row["budget_score"],
                 "trendScore": row["trend_score"],
-                "successProbability": row["success_probability"],
+                "suitabilityScore": row["success_probability"],
             },
             "verdict": row["verdict"],
             "dataSource": row["data_source"],
@@ -192,7 +211,13 @@ def get_analysis(analysis_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[D
         ).fetchone()
     if not row:
         return None
-    return json.loads(row["payload_json"])
+    result = json.loads(row["payload_json"])
+    # Keep historical databases readable without changing the old SQL column name.
+    for scores in [result["scores"], *result.get("alternatives", [])]:
+        if "successProbability" in scores:
+            scores["suitabilityScore"] = scores.pop("successProbability")
+    result.setdefault("scoreMethod", "Legacy weighted baseline")
+    return result
 
 
 def get_report_pdf(analysis_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[bytes]:

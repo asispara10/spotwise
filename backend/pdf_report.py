@@ -99,7 +99,7 @@ def generate_analysis_pdf(analysis: Dict[str, Any]) -> bytes:
     scores = analysis.get("scores", {})
     _section(pdf, "Summary scores")
     score_rows = [
-        ["Success score", f"{scores.get('successProbability', 0):.1f}%", analysis.get("verdict", "")],
+        ["Location Suitability Score", f"{scores.get('suitabilityScore', 0):.1f}/100", analysis.get("verdict", "")],
         ["Demand", f"{scores.get('demandScore', 0):.1f}/100", "Mapped demand indicators"],
         ["Competition headroom", f"{scores.get('competitionScore', 0):.1f}/100", "Higher means more headroom"],
         ["Budget fit", f"{scores.get('budgetScore', 0):.1f}/100", analysis.get("metrics", {}).get("budgetTier", "")],
@@ -108,10 +108,17 @@ def generate_analysis_pdf(analysis: Dict[str, Any]) -> bytes:
     pdf.set_font("Helvetica", "I", 8)
     _multi(
         pdf,
-        "The success score is a weighted decision-support index, not a statistically calibrated probability.",
+        f"Method: {analysis.get('scoreMethod', 'Weighted baseline')}. Suitability is an index out of 100. "
+        "It does not predict financial success.",
     )
 
-    _section(pdf, "Weighted scoring breakdown")
+    if analysis.get("modelInfo"):
+        info = analysis["modelInfo"]
+        _multi(pdf, f"Local Ridge model trained {info['trained']} on {info['n']} sites. "
+                    f"Spatial validation MAE {info['mae']:.2f} on the 1-5 rating scale. "
+                    "Budget fit is separate from the trained score.")
+    else:
+        _section(pdf, "Weighted scoring breakdown")
     formula_rows = [
         [
             row.get("factor", ""),
@@ -121,7 +128,8 @@ def generate_analysis_pdf(analysis: Dict[str, Any]) -> bytes:
         ]
         for row in analysis.get("formulaBreakdown", [])
     ]
-    _rows(pdf, ["Factor", "Weight", "Score", "Points"], formula_rows)
+    if formula_rows:
+        _rows(pdf, ["Factor", "Weight", "Score", "Points"], formula_rows)
 
     metrics = analysis.get("metrics", {})
     _section(pdf, "Population and market evidence")
@@ -150,20 +158,22 @@ def generate_analysis_pdf(analysis: Dict[str, Any]) -> bytes:
     for insight in analysis.get("insights", []):
         _multi(pdf, f"- {insight}")
 
-    _section(pdf, "Alternative nearby sectors")
+    if analysis.get("alternatives"):
+        _section(pdf, "Alternative nearby sectors")
     alternatives = [
         [
             item.get("name", ""),
-            f"{item.get('successProbability', 0):.1f}%",
+            f"{item.get('suitabilityScore', 0):.1f}/100",
             str(item.get("competitorCount", 0)),
             f"{item.get('lat', 0):.5f}, {item.get('lon', 0):.5f}",
             f"{item.get('deltaFromTarget', 0):+.1f}",
         ]
         for item in analysis.get("alternatives", [])
     ]
-    _rows(pdf, ["Sector", "Score", "Rivals", "Coordinates", "Delta"], alternatives)
+    if alternatives:
+        _rows(pdf, ["Sector", "Score", "Rivals", "Coordinates", "Delta"], alternatives)
 
-    _section(pdf, "Nearby mapped competitors")
+    _section(pdf, "Nearby mapped competitors (first 30)")
     competitor_rows = [
         [item.get("name", "Unnamed"), item.get("category", ""), f"{item.get('distanceM', 0)} m"]
         for item in analysis.get("competitors", [])[:30]

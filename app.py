@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from datetime import datetime, timezone
@@ -11,7 +12,10 @@ import pandas as pd
 import streamlit as st
 from streamlit_folium import st_folium
 
+from backend import study
+from study_ui import render_study
 from backend.db import (
+    get_snapshot,
     delete_analysis,
     get_analysis,
     get_report_pdf,
@@ -31,7 +35,7 @@ from backend.overpass_client import (
     geocode_area,
 )
 from backend.pdf_report import generate_analysis_pdf
-from backend.scoring import WEIGHTS, run_location_analysis
+from backend.scoring import run_location_analysis
 
 
 st.set_page_config(
@@ -40,12 +44,24 @@ st.set_page_config(
     layout="wide",
 )
 init_db()
+study.init_study()
 
 
 def run_analysis(input_values: Dict[str, Any]) -> Dict[str, Any]:
-    lat, lon, resolved_area, is_live_geocode = geocode_area(input_values["targetArea"])
-    if not is_live_geocode:
-        raise OSMServiceUnavailable("The location was not confirmed by live OpenStreetMap geocoding.")
+    model = None
+    if input_values.get("studyGPS"):
+        lat, lon = study.coordinates(input_values["studyGPS"])
+        resolved_area = f"Verified field pin · Birtamode, Jhapa · {lat}, {lon}"
+        if input_values.get("useModel"):
+            model = study.latest()
+            if not model:
+                raise ValueError("Train a local model under Café study first.")
+    else:
+        if input_values.get("useModel"):
+            raise ValueError("Choose a verified Birtamode GPS site for local predictions.")
+        lat, lon, resolved_area, is_live_geocode = geocode_area(input_values["targetArea"])
+        if not is_live_geocode:
+            raise OSMServiceUnavailable("The location was not confirmed by live OpenStreetMap geocoding.")
 
     competitors, amenities, data_source = get_live_osm_data(
         lat=lat,
@@ -79,11 +95,11 @@ def run_analysis(input_values: Dict[str, Any]) -> Dict[str, Any]:
         all_competitors=competitors,
         all_amenities=amenities,
         data_source=data_source,
+        model=model,
     )
     result["createdAt"] = datetime.now(timezone.utc).isoformat()
     pdf_bytes = generate_analysis_pdf(result)
-    save_analysis(result, report_pdf=pdf_bytes)
-    return result
+    return save_analysis(result, report_pdf=pdf_bytes)
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -98,6 +114,8 @@ def get_live_osm_data(
 
 
 def get_or_create_report(analysis: Dict[str, Any]) -> bytes:
+    if analysis.get("scoreMethod", "").startswith("Legacy"):
+        return generate_analysis_pdf(analysis)
     report = get_report_pdf(analysis["id"])
     if report:
         return report
@@ -122,14 +140,18 @@ def render_analysis(analysis: Dict[str, Any]) -> None:
             "This saved analysis came from the older version's generated offline sample data. "
             "It is not live OpenStreetMap evidence and should not be used for a real location decision."
         )
+    if model_info := analysis.get("modelInfo"):
+        st.info(f"Local café model · {model_info['n']} rated sites · held-out error "
+                f"{model_info['mae']:.2f} rating points. Budget and demand indicators below are contextual.")
     else:
-        st.warning(
-            "Scores are transparent decision-support indicators based on mapped OpenStreetMap data. "
-            "They are not a validated prediction of business success."
-        )
+        st.info(f"{analysis['scoreMethod']} · This score uses fixed weights. "
+                "It is an exploratory indicator, not a prediction of business success.")
 
+    if metrics.get("competitorCount") == 0:
+        st.warning("No competitors mapped inside the radius. Verify nearby businesses on foot. "
+                   "The baseline uses neutral competition headroom when coverage is uncertain.")
     columns = st.columns(4)
-    columns[0].metric("Success probability score", f"{scores['successProbability']:.1f}%", analysis["verdict"])
+    columns[0].metric("Location Suitability Score", f"{scores['suitabilityScore']:.1f} / 100", analysis["verdict"])
     columns[1].metric("Demand", f"{scores['demandScore']:.1f} / 100")
     columns[2].metric(
         "Competition headroom",
@@ -161,26 +183,15 @@ def render_analysis(analysis: Dict[str, Any]) -> None:
         "DBSCAN clusters within 300 m" if cluster_count is not None else "Not calculated in this saved analysis",
     )
 
-    st.subheader("Explainable weighted score")
-    formula = pd.DataFrame(analysis["formulaBreakdown"])
-    formula["weight"] = formula["weight"].map(lambda value: f"{value * 100:.0f}%")
-    st.dataframe(
-        formula[["factor", "weight", "rawScore", "weightedPoints", "detail"]],
-        hide_index=True,
-        width="stretch",
-    )
-
-    with st.expander("How to interpret this result"):
-        st.write(
-            f"Demand {WEIGHTS['demand']:.0%} + competition headroom {WEIGHTS['competition']:.0%} + "
-            f"budget fit {WEIGHTS['budget']:.0%} + sector/customer fit {WEIGHTS['trend']:.0%}. "
-            "The sector/customer factor is a rule-based heuristic, not a measured time trend."
-        )
-        st.write(
-            f"The target contains {metrics.get('competitorCount', len(analysis.get('competitors', [])))} mapped competitors, "
-            f"{metrics.get('totalAmenities', len(analysis.get('amenities', [])))} mapped demand indicators, "
-            f"{metrics.get('institutionsCount', 0)} institutions, and {metrics.get('transitCount', 0)} transit points."
-        )
+    if model_info:
+        st.caption(f"Ridge regression trained {model_info['trained']}. Predictions use mapped café, institution, "
+                   "transit, commercial and residential counts. The estimated rating is rescaled from 1–5 to 0–100.")
+    else:
+        st.subheader("Weighted baseline")
+        formula = pd.DataFrame(analysis["formulaBreakdown"])
+        formula["weight"] = formula["weight"].map(lambda value: f"{value * 100:.0f}%")
+        st.dataframe(formula[["factor", "weight", "rawScore", "weightedPoints", "detail"]],
+                     hide_index=True, width="stretch")
 
     st.subheader("Insights")
     for insight in analysis["insights"]:
@@ -190,11 +201,14 @@ def render_analysis(analysis: Dict[str, Any]) -> None:
     with left:
         st.subheader("Alternative nearby sectors")
         alternatives = pd.DataFrame(analysis["alternatives"])
-        if not alternatives.empty:
+        if alternatives.empty:
+            st.caption("Compare verified sites in Café study." if model_info else
+                       "No nearby sectors passed the evidence check.")
+        else:
             st.dataframe(
                 alternatives[
-                    ["name", "distanceFromTargetM", "demandScore", "competitorCount", "successProbability", "deltaFromTarget"]
-                ],
+                    ["name", "distanceFromTargetM", "demandScore", "competitorCount", "suitabilityScore", "deltaFromTarget"]
+                ].rename(columns={"suitabilityScore": "Suitability / 100", "deltaFromTarget": "Point difference"}),
                 hide_index=True,
                 width="stretch",
             )
@@ -215,6 +229,13 @@ def render_analysis(analysis: Dict[str, Any]) -> None:
         columns_to_show = [column for column in ["name", "category", "distanceM", "population"] if column in amenities]
         st.dataframe(amenities[columns_to_show], hide_index=True, width="stretch")
 
+    snapshot = get_snapshot(analysis["id"])
+    if snapshot:
+        st.download_button("Download complete OSM snapshot", json.dumps({
+            "source": analysis["dataSource"], "saved": analysis["createdAt"],
+            "centre": analysis["coordinates"], "radiusM": analysis["radiusM"],
+            "includesAlternativeContext": True, **snapshot}, ensure_ascii=False),
+            f"SpotWise_{analysis['id'][:8]}.json", "application/json")
     report = get_or_create_report(analysis)
     safe_area = re.sub(r"[^A-Za-z0-9_-]+", "_", analysis["targetArea"]).strip("_")[:36] or "site"
     st.download_button(
@@ -289,14 +310,19 @@ def render_history() -> None:
                 f"{item['resolvedArea']} | {item['radiusM']} m | "
                 f"{item['currency']} {item['budget']:,.0f} | {item['createdAt']}"
             )
-            score_col.metric("Success score", f"{scores['successProbability']:.1f}%")
+            score_col.caption(item["scoreMethod"])
+            score_col.metric("Location Suitability Score", f"{scores['suitabilityScore']:.1f} / 100")
             actions_col.button(
                 "Open",
                 key=f"open-{item['id']}",
                 on_click=open_saved_analysis,
                 args=(item["id"],),
             )
-            report = get_report_pdf(item["id"])
+            if item["scoreMethod"].startswith("Legacy"):
+                actions_col.caption("Open to regenerate the archived report.")
+                report = None
+            else:
+                report = get_report_pdf(item["id"])
             if report:
                 actions_col.download_button(
                     "PDF",
@@ -305,7 +331,7 @@ def render_history() -> None:
                     mime="application/pdf",
                     key=f"pdf-{item['id']}",
                 )
-            else:
+            elif not item["scoreMethod"].startswith("Legacy"):
                 actions_col.button(
                     "Create PDF",
                     key=f"create-pdf-{item['id']}",
@@ -331,24 +357,25 @@ def create_saved_report(analysis_id: str) -> None:
 
 
 def render_methodology() -> None:
-    st.title("SpotWise scoring methodology")
-    st.write(
-        "SpotWise geocodes the user-selected area, retrieves nearby OpenStreetMap features, "
-        "then computes an explainable weighted location score. Results depend on OSM coverage."
-    )
-    st.latex(
-        r"Success\ score = 0.40D + 0.30C + 0.15B + 0.15T"
-    )
-    st.markdown(
-        "- **Demand (D):** distance-weighted institutions, transit, commerce, residential buildings, "
-        "and any direct nearby OSM population tags. Population tags are sparse; building counts are only a proxy.\n"
-        "- **Competition headroom (C):** competitor count and proximity, with DBSCAN clusters shown as a separate density view.\n"
-        "- **Budget fit (B):** user budget compared with documented sector benchmark assumptions.\n"
-        "- **Sector/customer fit (T):** a transparent rule-based heuristic; it is not a measured trend forecast."
-    )
-    st.caption(
-        "The final percentage is a weighted decision-support score, not a calibrated probability of business success."
-    )
+    st.title("How SpotWise assesses locations")
+    st.markdown("""
+### Map evidence
+Each area requires at least three mapped places, including a demand indicator.
+Population tags alone do not count. This is a pilot filter, not proof of map completeness.
+With no mapped competitors the baseline uses neutral headroom (50). Check conditions on site.
+
+### Weighted baseline
+The starting score uses 40% mapped demand, 30% competition headroom,
+15% budget fit and 15% sector and audience fit. DBSCAN finds clusters of competitors
+within a 300 m neighbourhood. The budget benchmark is an assumption.
+Nearby alternatives are directional areas, not verified rental properties.
+
+### Birtamode café model
+Use independent ratings for a small sit-down café serving mixed customers within 500 m.
+Ridge regression uses five mapped counts. Each validation fold holds out entire grid blocks.
+The model is offered only if it beats a training-fold median benchmark.
+A rating of 1 maps to 0 and 5 maps to 100. Neither method predicts profits or success probability.
+    """)
 
 
 def _apply_ui_styles() -> None:
@@ -503,16 +530,19 @@ def _apply_ui_styles() -> None:
 def _load_sample_site() -> None:
     st.session_state["active_page"] = "Analyzer"
     st.session_state["preset_choice"] = CURATED_PRESETS[0]["label"]
+    st.session_state.pop("applied_preset", None)
+    st.session_state.pop("current_analysis", None)
+    st.session_state["pin_mode"] = False
 
 
 def main() -> None:
     defaults = {
         "form_business_type": "cafe",
-        "form_target_area": "Thamel, Kathmandu",
-        "form_radius": 1000,
+        "form_target_area": "Birtamode, Jhapa, Nepal",
+        "form_radius": 500,
         "form_budget": 1800000.0,
         "form_currency": "NPR",
-        "form_customer": "tourists",
+        "form_customer": "mixed",
         "preset_choice": "Custom input",
     }
     for key, value in defaults.items():
@@ -528,14 +558,14 @@ def main() -> None:
     with nav_col:
         page = st.radio(
             "Workspace",
-            ["Analyzer", "Saved History", "Methodology"],
+            ["Analyzer", "Café study", "Saved History", "Methodology"],
             key="active_page",
             horizontal=True,
             label_visibility="collapsed",
         )
     with sample_col:
         st.button(
-            "Load Sample Site",
+            "Birtamode café",
             key="load-sample-site",
             type="primary",
             on_click=_load_sample_site,
@@ -576,25 +606,38 @@ def main() -> None:
                                 if key != "preset_choice":
                                     st.session_state[key] = value
 
+                pin_mode = st.toggle("Verified Birtamode café GPS", key="pin_mode")
+                use_model = False
+                if pin_mode:
+                    st.caption("Only use a field-verified pin inside Birtamode. Café · 500 m · mixed customers.")
+                    model = study.latest()
+                    if model and model["mae"] < model["baseline_mae"]:
+                        use_model = st.checkbox("Use trained café model", value=True)
+                    else:
+                        st.caption("Weighted baseline only. Collect ratings and train in Café study.")
                 with st.form("analysis-input"):
-                    business_type = st.selectbox(
-                        "Business Type",
-                        list(BUSINESS_CATALOG),
-                        format_func=lambda key: BUSINESS_CATALOG[key]["label"],
-                        key="form_business_type",
-                    )
-                    target_area = st.text_input(
-                        "Target City or Area",
-                        key="form_target_area",
-                    )
-                    radius_m = st.slider(
-                        "Search Radius",
-                        min_value=250,
-                        max_value=5000,
-                        step=250,
-                        key="form_radius",
-                        format="%d m",
-                    )
+                    if pin_mode:
+                        business_type, radius_m = "cafe", study.RADIUS
+                        target_area = st.text_input("GPS latitude, longitude", key="pin_input")
+                    else:
+                        business_type = st.selectbox(
+                            "Business Type",
+                            list(BUSINESS_CATALOG),
+                            format_func=lambda key: BUSINESS_CATALOG[key]["label"],
+                            key="form_business_type",
+                        )
+                        target_area = st.text_input(
+                            "Target City or Area",
+                            key="form_target_area",
+                        )
+                        radius_m = st.slider(
+                            "Search Radius",
+                            min_value=250,
+                            max_value=5000,
+                            step=250,
+                            key="form_radius",
+                            format="%d m",
+                        )
                     currency_col, budget_col = st.columns([0.36, 0.64], gap="small")
                     with currency_col:
                         currency = st.selectbox(
@@ -610,7 +653,7 @@ def main() -> None:
                             step=50000.0,
                             key="form_budget",
                         )
-                    customer_group = st.selectbox(
+                    customer_group = "mixed" if pin_mode else st.selectbox(
                         "Target Customer Group",
                         [group["id"] for group in CUSTOMER_GROUPS],
                         format_func=lambda key: next(
@@ -625,7 +668,10 @@ def main() -> None:
                     )
 
                 if submitted:
+                    st.session_state.pop("current_analysis", None)
                     values = {
+                        "studyGPS": target_area.strip() if pin_mode else None,
+                        "useModel": use_model,
                         "businessType": business_type,
                         "targetArea": target_area.strip(),
                         "radiusM": int(radius_m),
@@ -634,7 +680,7 @@ def main() -> None:
                         "targetCustomer": customer_group,
                     }
                     if len(values["targetArea"]) < 2:
-                        st.error("Enter a city or neighborhood with at least two characters.")
+                        st.error("Enter a GPS pair or a valid area name.")
                     elif values["budget"] <= 0:
                         st.error("Enter a positive startup budget.")
                     else:
@@ -658,9 +704,11 @@ def main() -> None:
             st.markdown("## Evaluate a Business Location Before Investing")
             st.write(
                 "Enter your business type, target area, startup budget, and customer group. "
-                "SpotWise uses live OpenStreetMap evidence and an explainable weighted model "
+                "SpotWise uses live OpenStreetMap evidence and an explicit baseline or a locally trained model "
                 "to compare locations before you invest."
             )
+    elif page == "Café study":
+        render_study(get_live_osm_data)
     elif page == "Saved History":
         render_history()
     else:

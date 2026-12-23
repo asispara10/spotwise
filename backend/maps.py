@@ -8,7 +8,7 @@ import folium
 
 def build_preview_map() -> folium.Map:
     """Show a map canvas before an analysis has supplied verified coordinates."""
-    return folium.Map(location=[27.7154, 85.3123], zoom_start=13, control_scale=True)
+    return folium.Map(location=[26.643037, 87.991865], zoom_start=13, control_scale=True)
 
 
 def build_analysis_map(analysis: Dict[str, Any]) -> folium.Map:
@@ -52,6 +52,10 @@ def build_analysis_map(analysis: Dict[str, Any]) -> folium.Map:
             icon=folium.Icon(color=color, icon="shopping-cart", prefix="fa"),
         ).add_to(competitors)
     competitors.add_to(map_view)
+    if analysis.get("competitors"):
+        from folium.plugins import HeatMap
+        HeatMap([[c["lat"], c["lon"]] for c in analysis["competitors"]],
+                name="Competitor density", show=False, radius=24).add_to(map_view)
 
     amenities = folium.FeatureGroup(name="Demand indicators", show=True)
     for amenity in analysis.get("amenities", []):
@@ -70,7 +74,7 @@ def build_analysis_map(analysis: Dict[str, Any]) -> folium.Map:
         folium.Marker(
             location=[alternative["lat"], alternative["lon"]],
             tooltip=f"{escape(str(alternative['name']))}: "
-            f"{alternative['successProbability']:.1f}% score",
+            f"{alternative['suitabilityScore']:.1f}/100 baseline",
             icon=folium.Icon(color="green" if alternative["deltaFromTarget"] > 0 else "beige"),
         ).add_to(alternatives)
     alternatives.add_to(map_view)

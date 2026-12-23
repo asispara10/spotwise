@@ -12,3 +12,13 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Keep local study records, rater exports and Streamlit credentials private
+.streamlit/secrets.toml
+*.db
+*.db-shm
+*.db-wal
+*.sqlite*
+SpotWise_*.csv
+SpotWise_*.xlsx
+SpotWise_*.json
