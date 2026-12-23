@@ -1,19 +1,29 @@
-"""OpenStreetMap Nominatim + Overpass API client with resilient regional snapshots."""
+"""Live OpenStreetMap Nominatim and Overpass API client."""
 
-import hashlib
 import json
 import math
+import threading
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 USER_AGENT = "SpotWise-Location-DSS/1.0 (Academic Research & SME Decision Support)"
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 OVERPASS_ENDPOINTS = [
-    "https://overpass-api.de/api/interpreter",
-    "https://overpass.kumi.systems/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://ovp.dresel.systems/api-as/interpreter",
 ]
+
+_NOMINATIM_LOCK = threading.Lock()
+_LAST_NOMINATIM_REQUEST = 0.0
+
+
+class OSMServiceUnavailable(RuntimeError):
+    """Raised when a live OpenStreetMap service cannot provide requested data."""
 
 # Currency conversion factors relative to NPR (1 USD ~ 135 NPR, 1 MYR ~ 30 NPR)
 CURRENCY_TO_NPR = {
@@ -171,25 +181,7 @@ CURATED_PRESETS = [
     },
 ]
 
-# Known city anchor coordinates to accelerate resolution and enable offline resilience
-KNOWN_LOCATIONS: Dict[str, Tuple[float, float, str]] = {
-    "thamel, kathmandu": (27.7154, 85.3123, "Thamel, Kathmandu, Bagmati Province, Nepal"),
-    "kathmandu": (27.7172, 85.3240, "Kathmandu, Bagmati Province, Nepal"),
-    "new baneshwor, kathmandu": (27.6889, 85.3358, "New Baneshwor, Kathmandu, Nepal"),
-    "jawalakhel, lalitpur": (27.6732, 85.3129, "Jawalakhel, Lalitpur, Bagmati Province, Nepal"),
-    "lalitpur": (27.6644, 85.3188, "Lalitpur (Patan), Bagmati Province, Nepal"),
-    "patan": (27.6766, 85.3248, "Patan, Lalitpur, Nepal"),
-    "lakeside, pokhara": (28.2096, 83.9596, "Lakeside, Pokhara, Gandaki Province, Nepal"),
-    "pokhara": (28.2096, 83.9856, "Pokhara, Gandaki Province, Nepal"),
-    "bhaktapur": (27.6710, 85.4298, "Bhaktapur, Bagmati Province, Nepal"),
-    "biratnagar": (26.4525, 87.2718, "Biratnagar, Koshi Province, Nepal"),
-    "bukit bintang, kuala lumpur": (3.1466, 101.7115, "Bukit Bintang, Kuala Lumpur, Malaysia"),
-    "kuala lumpur": (3.1390, 101.6869, "Kuala Lumpur, Federal Territory, Malaysia"),
-    "petaling jaya": (3.1073, 101.6067, "Petaling Jaya, Selangor, Malaysia"),
-    "bangsar, kuala lumpur": (3.1292, 101.6787, "Bangsar, Kuala Lumpur, Malaysia"),
-}
-
-
+@lru_cache(maxsize=512)
 def geocode_area(area_query: str) -> Tuple[float, float, str, bool]:
     """Resolve an area string to (lat, lon, display_name, is_live_osm)."""
     cleaned = area_query.strip()
@@ -197,6 +189,12 @@ def geocode_area(area_query: str) -> Tuple[float, float, str, bool]:
         raise ValueError("Target area cannot be empty.")
 
     try:
+        global _LAST_NOMINATIM_REQUEST
+        with _NOMINATIM_LOCK:
+            elapsed = time.monotonic() - _LAST_NOMINATIM_REQUEST
+            if elapsed < 1.0:
+                time.sleep(1.0 - elapsed)
+            _LAST_NOMINATIM_REQUEST = time.monotonic()
         params = urllib.parse.urlencode({"q": cleaned, "format": "json", "limit": 1})
         req = urllib.request.Request(
             f"{NOMINATIM_URL}?{params}",
@@ -212,19 +210,14 @@ def geocode_area(area_query: str) -> Tuple[float, float, str, bool]:
                 str(hit.get("display_name") or cleaned),
                 True,
             )
-    except Exception:
-        pass
+    except Exception as exc:
+        raise OSMServiceUnavailable(
+            "OpenStreetMap geocoding is temporarily unavailable. Please retry when online."
+        ) from exc
 
-    lower = cleaned.lower()
-    for key, coords in KNOWN_LOCATIONS.items():
-        if key in lower or lower in key:
-            return coords[0], coords[1], coords[2], False
-
-    # Deterministic fallback coordinate anchor derived from area string hash
-    digest = hashlib.sha256(lower.encode("utf-8")).digest()
-    lat_offset = ((digest[0] / 255.0) - 0.5) * 0.08
-    lon_offset = ((digest[1] / 255.0) - 0.5) * 0.08
-    return 27.7050 + lat_offset, 85.3180 + lon_offset, f"{cleaned} (Regional Coordinate Anchor)", False
+    raise ValueError(
+        f"OpenStreetMap could not find '{cleaned}'. Check the spelling or add a city/country."
+    )
 
 
 def _classify_amenity(tags: Dict[str, Any]) -> str:
@@ -236,6 +229,10 @@ def _classify_amenity(tags: Dict[str, Any]) -> str:
     highway = str(tags.get("highway", "")).lower()
     building = str(tags.get("building", "")).lower()
     healthcare = str(tags.get("healthcare", "")).lower()
+    place = str(tags.get("place", "")).lower()
+
+    if place in ("neighbourhood", "suburb", "quarter", "locality") and tags.get("population"):
+        return "population"
 
     if amenity in ("school", "kindergarten", "college"):
         return "school"
@@ -251,7 +248,7 @@ def _classify_amenity(tags: Dict[str, Any]) -> str:
         return "hotel"
     if office or amenity in ("townhall", "courthouse"):
         return "office"
-    if building in ("apartments", "residential", "house"):
+    if building in ("apartments", "residential", "house", "detached", "terrace"):
         return "residential"
     if shop:
         return "commercial"
@@ -265,6 +262,14 @@ def _element_coords(el: Dict[str, Any]) -> Optional[Tuple[float, float]]:
     if isinstance(center, dict) and "lat" in center and "lon" in center:
         return float(center["lat"]), float(center["lon"])
     return None
+
+
+def _population_value(value: Any) -> Optional[int]:
+    try:
+        parsed = int(str(value).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def _matches_competitor(tags: Dict[str, Any], business_type: str) -> bool:
@@ -308,7 +313,7 @@ def _build_overpass_query(lat: float, lon: float, query_radius: int, business_ty
 
     comp_block = "\n".join(comp_clauses)
     return f"""
-[out:json][timeout:12];
+[out:json][timeout:20];
 (
 {comp_block}
   node["amenity"~"school|university|college|hospital|clinic|bank|atm|bus_station"](around:{query_radius},{lat:.6f},{lon:.6f});
@@ -317,87 +322,13 @@ def _build_overpass_query(lat: float, lon: float, query_radius: int, business_ty
   node["tourism"~"hotel|guest_house|hostel"](around:{query_radius},{lat:.6f},{lon:.6f});
   node["office"](around:{query_radius},{lat:.6f},{lon:.6f});
   node["shop"](around:{query_radius},{lat:.6f},{lon:.6f});
+  way["building"~"apartments|residential|house|detached|terrace"](around:{query_radius},{lat:.6f},{lon:.6f});
+  node["place"~"neighbourhood|suburb|quarter|locality"]["population"](around:{query_radius},{lat:.6f},{lon:.6f});
+  way["place"~"neighbourhood|suburb|quarter|locality"]["population"](around:{query_radius},{lat:.6f},{lon:.6f});
+  relation["place"~"neighbourhood|suburb|quarter|locality"]["population"](around:{query_radius},{lat:.6f},{lon:.6f});
 );
-out center 250;
+out center;
 """.strip()
-
-
-def _generate_offline_snapshot(
-    lat: float,
-    lon: float,
-    radius_m: int,
-    business_type: str,
-    area_name: str,
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Deterministic OSM-structured regional fallback when Overpass is unreachable."""
-    seed_bytes = hashlib.sha256(f"{area_name.lower()}::{business_type}".encode("utf-8")).digest()
-
-    def rand_unit(idx: int) -> float:
-        return seed_bytes[idx % len(seed_bytes)] / 255.0
-
-    biz_label = BUSINESS_CATALOG.get(business_type, BUSINESS_CATALOG["cafe"])["label"].split("/")[0].strip()
-
-    competitors: List[Dict[str, Any]] = []
-    comp_count = 4 + (seed_bytes[0] % 8)  # 4..11 competitors within extended radius
-    sample_suffixes = [
-        "Corner", "Hub", "Central", "Express", "Plaza",
-        "Square", "Point", "House", "Bazaar", "Studio", "Lane",
-    ]
-    # Bias competitors slightly toward one side so alternative quadrants show clear opportunity differences
-    bias_angle = rand_unit(2) * 2.0 * math.pi
-    for i in range(comp_count):
-        angle = (bias_angle + (rand_unit(i + 3) - 0.5) * 2.4) % (2.0 * math.pi)
-        dist_frac = 0.14 + rand_unit(i + 10) * 1.15
-        dist_m = dist_frac * radius_m
-        d_lat = (dist_m * math.cos(angle)) / 111320.0
-        d_lon = (dist_m * math.sin(angle)) / (111320.0 * max(0.2, math.cos(math.radians(lat))))
-        competitors.append(
-            {
-                "id": f"osm-comp-{i+1}",
-                "name": f"{sample_suffixes[i % len(sample_suffixes)]} {biz_label}",
-                "category": business_type,
-                "lat": round(lat + d_lat, 6),
-                "lon": round(lon + d_lon, 6),
-                "tags": {"source": "osm_snapshot"},
-            }
-        )
-
-    amenities: List[Dict[str, Any]] = []
-    driver_templates = [
-        ("school", "Public High School"),
-        ("university", "Regional Campus"),
-        ("hospital", "Community Medical Center"),
-        ("transit", "Main Transit Stop"),
-        ("bank", "Commercial Bank Branch"),
-        ("office", "Business Arcade Offices"),
-        ("hotel", "City Guesthouse"),
-        ("residential", "Residential Block"),
-        ("commercial", "Retail Market Cluster"),
-    ]
-    amenity_count = 18 + (seed_bytes[1] % 14)  # 18..31 demand indicators
-    opposite_bias = (bias_angle + math.pi) % (2.0 * math.pi)
-    for j in range(amenity_count):
-        # Spread demand drivers broadly, slightly richer away from competitor cluster
-        if j % 3 == 0:
-            angle = (opposite_bias + (rand_unit(j + 5) - 0.5) * 2.1) % (2.0 * math.pi)
-        else:
-            angle = (rand_unit(j + 14) * 2.0 * math.pi)
-        dist_frac = 0.12 + rand_unit(j + 20) * 1.25
-        dist_m = dist_frac * radius_m
-        d_lat = (dist_m * math.cos(angle)) / 111320.0
-        d_lon = (dist_m * math.sin(angle)) / (111320.0 * max(0.2, math.cos(math.radians(lat))))
-        cat, base_name = driver_templates[j % len(driver_templates)]
-        amenities.append(
-            {
-                "id": f"osm-amen-{j+1}",
-                "name": f"{base_name} #{(j // len(driver_templates)) + 1}",
-                "category": cat,
-                "lat": round(lat + d_lat, 6),
-                "lon": round(lon + d_lon, 6),
-            }
-        )
-
-    return competitors, amenities
 
 
 def fetch_osm_pois(
@@ -405,14 +336,17 @@ def fetch_osm_pois(
     lon: float,
     radius_m: int,
     business_type: str,
-    area_name: str,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], str]:
-    """Fetch nearby competitors and demand amenities from Overpass API with fallback."""
-    extended_radius = int(min(max(radius_m * 1.45, 750), 4000))
+    """Fetch live competitors and demand indicators; never replace missing data with samples."""
+    alternative_offset = max(350, min(radius_m * 0.72, 1200))
+    alternative_radius = max(400, radius_m * 0.85)
+    extended_radius = int(math.ceil(max(radius_m, alternative_offset + alternative_radius) + 100))
     ql = _build_overpass_query(lat, lon, extended_radius, business_type)
     body = urllib.parse.urlencode({"data": ql}).encode("utf-8")
+    failures: List[str] = []
 
     for endpoint in OVERPASS_ENDPOINTS:
+        host = urllib.parse.urlparse(endpoint).netloc
         try:
             req = urllib.request.Request(
                 endpoint,
@@ -422,10 +356,15 @@ def fetch_osm_pois(
                     "Content-Type": "application/x-www-form-urlencoded",
                 },
             )
-            with urllib.request.urlopen(req, timeout=8.0) as resp:
+            # Allow a little more than the server-side query limit for response transfer.
+            with urllib.request.urlopen(req, timeout=35.0) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
-            elements = raw.get("elements", [])
+            if not isinstance(raw, dict):
+                failures.append(f"{host}: response was not a JSON object")
+                continue
+            elements = raw.get("elements")
             if not isinstance(elements, list):
+                failures.append(f"{host}: response did not contain an elements list")
                 continue
 
             competitors: List[Dict[str, Any]] = []
@@ -462,21 +401,50 @@ def fetch_osm_pois(
                     )
                 else:
                     cat = _classify_amenity(tags)
+                    amenity = {
+                        "id": el_id,
+                        "name": name,
+                        "category": cat,
+                        "lat": round(coords[0], 6),
+                        "lon": round(coords[1], 6),
+                    }
+                    if cat == "population":
+                        population = _population_value(tags.get("population"))
+                        if population is None:
+                            continue
+                        amenity["population"] = population
                     amenities.append(
-                        {
-                            "id": el_id,
-                            "name": name,
-                            "category": cat,
-                            "lat": round(coords[0], 6),
-                            "lon": round(coords[1], 6),
-                        }
+                        amenity
                     )
 
-            # Only accept live result if Overpass returned meaningful spatial coverage
-            if len(competitors) + len(amenities) >= 3:
-                return competitors, amenities, "OpenStreetMap Overpass API (Live)"
-        except Exception:
+            source = "OpenStreetMap Overpass API (Live)"
+            if not competitors and not amenities:
+                source += " - No mapped features returned"
+            return competitors, amenities, source
+        except urllib.error.HTTPError as exc:
+            try:
+                response_text = " ".join(exc.read(800).decode("utf-8", "replace").split())
+            except OSError:
+                response_text = ""
+            detail = f" {response_text[:240]}" if response_text else ""
+            failures.append(f"{host}: HTTP {exc.code} {exc.reason}.{detail}")
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError):
+                summary = "connection timed out"
+            else:
+                summary = " ".join(str(reason).split())[:180]
+            failures.append(f"{host}: connection error ({summary})")
+        except TimeoutError:
+            failures.append(f"{host}: request timed out")
+        except Exception as exc:
+            summary = " ".join(str(exc).split())[:180]
+            failures.append(f"{host}: {type(exc).__name__}: {summary}")
             continue
 
-    competitors, amenities = _generate_offline_snapshot(lat, lon, radius_m, business_type, area_name)
-    return competitors, amenities, "OSM Regional Snapshot (Offline Fallback)"
+    details = "; ".join(failures) or "No endpoint responded."
+    raise OSMServiceUnavailable(
+        "OpenStreetMap Overpass could not return live data. No substitute sample data was used. "
+        f"Endpoint details: {details} Retry in a few minutes if the response shows a timeout, "
+        "HTTP 429, 502, 503, or 504."
+    )

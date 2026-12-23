@@ -3,6 +3,9 @@
 import math
 from typing import Any, Dict, List, Tuple
 
+import pandas as pd
+from sklearn.cluster import DBSCAN
+
 from backend.overpass_client import BUSINESS_CATALOG, CURRENCY_TO_NPR
 
 # Transparent model weights matching SpotWise proposal methodology
@@ -48,15 +51,21 @@ def _filter_within_radius(
     center_lon: float,
     radius_m: float,
 ) -> List[Dict[str, Any]]:
-    within = []
-    for item in items:
-        d = haversine_m(center_lat, center_lon, float(item["lat"]), float(item["lon"]))
-        if d <= radius_m:
-            enriched = dict(item)
-            enriched["distanceM"] = round(d)
-            within.append(enriched)
-    within.sort(key=lambda x: x["distanceM"])
-    return within
+    frame = pd.DataFrame(items)
+    if frame.empty:
+        return []
+
+    frame["lat"] = pd.to_numeric(frame["lat"], errors="coerce")
+    frame["lon"] = pd.to_numeric(frame["lon"], errors="coerce")
+    frame = frame.dropna(subset=["lat", "lon"]).copy()
+    frame["distanceM"] = frame.apply(
+        lambda row: haversine_m(center_lat, center_lon, row["lat"], row["lon"]), axis=1
+    )
+    frame = frame.loc[frame["distanceM"] <= radius_m].sort_values("distanceM")
+    records = frame.to_dict(orient="records")
+    for record in records:
+        record["distanceM"] = round(float(record["distanceM"]))
+    return records
 
 
 def compute_demand_score(
@@ -69,6 +78,11 @@ def compute_demand_score(
 ) -> Tuple[float, Dict[str, Any]]:
     """Estimate market demand (0-100) from institutions, transit, business density, and customer fit."""
     local = _filter_within_radius(amenities, center_lat, center_lon, radius_m)
+    population_features = [
+        item for item in local
+        if item.get("category") == "population" and item.get("population") is not None
+    ]
+    local_amenities = [item for item in local if item.get("category") != "population"]
     affinity = CUSTOMER_AFFINITY.get(target_customer, CUSTOMER_AFFINITY["mixed"])
     biz = BUSINESS_CATALOG.get(business_type, BUSINESS_CATALOG["cafe"])
     key_drivers = set(biz["demandDrivers"])
@@ -76,7 +90,7 @@ def compute_demand_score(
     category_counts: Dict[str, int] = {}
     weighted_points = 0.0
 
-    for item in local:
+    for item in local_amenities:
         cat = item.get("category", "commercial")
         category_counts[cat] = category_counts.get(cat, 0) + 1
         dist_decay = 1.0 - 0.45 * (item["distanceM"] / max(radius_m, 1.0))
@@ -88,7 +102,15 @@ def compute_demand_score(
     area_km2 = math.pi * ((radius_m / 1000.0) ** 2)
     density_adjusted = weighted_points / max(0.45, math.sqrt(area_km2))
     # Smooth logistic-like saturation curve for interpretable 0-100 score
-    demand_score = round(_clamp(100.0 * (1.0 - math.exp(-density_adjusted / 42.0)), 12.0, 96.0), 1)
+    poi_demand_score = 100.0 * (1.0 - math.exp(-density_adjusted / 42.0))
+    population_values = [int(item["population"]) for item in population_features]
+    population_estimate = max(population_values) if population_values else None
+    if population_estimate is not None:
+        # OSM population tags are sparse. Use a small, explicit contribution only where a
+        # nearby named locality has a direct population tag; never invent a value.
+        population_score = 100.0 * (1.0 - math.exp(-population_estimate / 50000.0))
+        poi_demand_score = (0.85 * poi_demand_score) + (0.15 * population_score)
+    demand_score = round(_clamp(poi_demand_score, 12.0, 96.0), 1)
 
     institutions_count = (
         category_counts.get("school", 0)
@@ -104,12 +126,16 @@ def compute_demand_score(
     )
 
     return demand_score, {
-        "totalAmenities": len(local),
+        "totalAmenities": len(local_amenities),
         "institutionsCount": institutions_count,
         "transitCount": transit_count,
         "commercialCount": commercial_count,
+        "residentialStructureCount": category_counts.get("residential", 0),
+        "populationEstimate": population_estimate,
+        "populationFeatureCount": len(population_features),
         "categoryCounts": category_counts,
-        "localAmenities": local,
+        "localAmenities": local_amenities,
+        "populationFeatures": population_features,
     }
 
 
@@ -124,6 +150,21 @@ def compute_competition_score(
     Competition Favorability Score (0-100, higher = healthier market headroom).
     """
     local = _filter_within_radius(competitors, center_lat, center_lon, radius_m)
+    cluster_count = 0
+    if len(local) >= 2:
+        # DBSCAN's haversine metric consumes radians; 300 m is therefore converted
+        # to an angular distance using the mean Earth radius.
+        coordinates = [
+            [math.radians(item["lat"]), math.radians(item["lon"])] for item in local
+        ]
+        labels = DBSCAN(
+            eps=300.0 / 6371000.0,
+            min_samples=2,
+            metric="haversine",
+        ).fit_predict(coordinates)
+        for item, label in zip(local, labels):
+            item["clusterId"] = int(label) if int(label) >= 0 else None
+        cluster_count = len({int(label) for label in labels if int(label) >= 0})
     count = len(local)
 
     if count == 0:
@@ -132,6 +173,7 @@ def compute_competition_score(
             "nearestDistanceM": None,
             "avgDistanceM": None,
             "localCompetitors": [],
+            "clusterCount": 0,
         }
 
     nearest_m = float(local[0]["distanceM"])
@@ -153,6 +195,7 @@ def compute_competition_score(
         "nearestDistanceM": round(nearest_m),
         "avgDistanceM": round(avg_m),
         "localCompetitors": local,
+        "clusterCount": cluster_count,
     }
 
 
@@ -199,8 +242,7 @@ def compute_trend_score(
     competitor_count: int,
 ) -> float:
     """
-    Lightweight ridge-calibrated trend & customer alignment score (0-100),
-    combining sector baseline momentum, audience alignment, and market validation.
+    Rule-based sector and customer-fit indicator (0-100), not a time-series forecast.
     """
     biz = BUSINESS_CATALOG.get(business_type, BUSINESS_CATALOG["cafe"])
     base = float(biz["baseTrend"])
@@ -209,7 +251,7 @@ def compute_trend_score(
     validation_adj = 4.0 if (1 <= competitor_count <= 4 and demand_score >= 55.0) else 0.0
     if competitor_count > 9:
         validation_adj -= 5.0
-    # Regularized linear blend (ridge-style shrinkage toward neutral 65 prior)
+    # Shrink the hand-authored sector heuristic toward a neutral baseline.
     raw = base + customer_bonus + validation_adj + (demand_score - 60.0) * 0.12
     shrinkage = 0.88 * raw + 0.12 * 65.0
     return round(_clamp(shrinkage, 25.0, 95.0), 1)
@@ -277,7 +319,7 @@ def _build_insights(
 
     if trend_score >= 75:
         insights.append(
-            f"Target audience profile shows high demographic fit with {business_label.lower()} demand trends."
+            f"Selected customer group has a strong rule-based fit with the {business_label.lower()} sector."
         )
 
     return insights
@@ -415,14 +457,21 @@ def run_location_analysis(
             "weight": WEIGHTS["demand"],
             "rawScore": demand_score,
             "weightedPoints": round(WEIGHTS["demand"] * demand_score, 1),
-            "detail": f"{demand_meta['institutionsCount']} institutions, {demand_meta['transitCount']} transit stops, {demand_meta['commercialCount']} commercial nodes",
+            "detail": (
+                f"{demand_meta['institutionsCount']} institutions, {demand_meta['transitCount']} transit stops, "
+                f"{demand_meta['commercialCount']} commercial nodes, "
+                f"population tag {demand_meta['populationEstimate'] if demand_meta['populationEstimate'] is not None else 'unavailable'}"
+            ),
         },
         {
             "factor": "Competition Headroom",
             "weight": WEIGHTS["competition"],
             "rawScore": competition_score,
             "weightedPoints": round(WEIGHTS["competition"] * competition_score, 1),
-            "detail": f"{comp_meta['competitorCount']} direct rivals inside {radius_m} m (Intensity {competition_intensity}/100)",
+            "detail": (
+                f"{comp_meta['competitorCount']} direct rivals inside {radius_m} m "
+                f"({comp_meta['clusterCount']} DBSCAN clusters; intensity {competition_intensity}/100)"
+            ),
         },
         {
             "factor": "Budget Suitability",
@@ -495,6 +544,10 @@ def run_location_analysis(
             "institutionsCount": demand_meta["institutionsCount"],
             "transitCount": demand_meta["transitCount"],
             "commercialCount": demand_meta["commercialCount"],
+            "residentialStructureCount": demand_meta["residentialStructureCount"],
+            "populationEstimate": demand_meta["populationEstimate"],
+            "populationFeatureCount": demand_meta["populationFeatureCount"],
+            "competitorClusterCount": comp_meta["clusterCount"],
             "categoryCounts": demand_meta["categoryCounts"],
             "budgetTier": budget_meta["tier"],
             "recommendedMinNpr": budget_meta["recommendedMinNpr"],

@@ -3,18 +3,30 @@
 import json
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
-DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "spotwise.db")
+DEFAULT_DB_PATH = os.environ.get(
+    "SPOTWISE_DB_PATH",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "spotwise.db"),
+)
 
 
-def get_connection(db_path: str = DEFAULT_DB_PATH) -> sqlite3.Connection:
+@contextmanager
+def get_connection(db_path: str = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(db_path, check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    conn.execute("PRAGMA foreign_keys=ON;")
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        yield conn
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
@@ -43,20 +55,33 @@ def init_db(db_path: str = DEFAULT_DB_PATH) -> None:
                 verdict TEXT NOT NULL,
                 data_source TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
+                report_pdf BLOB,
                 created_at TEXT NOT NULL
             )
             """
         )
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(analyses)").fetchall()
+        }
+        needs_report_column = "report_pdf" not in columns
+        if needs_report_column:
+            conn.execute("ALTER TABLE analyses ADD COLUMN report_pdf BLOB")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_analyses_created_at
             ON analyses (created_at DESC)
             """
         )
-        conn.commit()
+        if needs_report_column:
+            # Rebuild the history index as part of the one-time legacy DB migration.
+            conn.execute("REINDEX idx_analyses_created_at")
 
 
-def save_analysis(record: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def save_analysis(
+    record: Dict[str, Any],
+    db_path: str = DEFAULT_DB_PATH,
+    report_pdf: Optional[bytes] = None,
+) -> Dict[str, Any]:
     created_at = record.get("createdAt") or datetime.now(timezone.utc).isoformat()
     record_to_store = dict(record)
     record_to_store["createdAt"] = created_at
@@ -70,8 +95,8 @@ def save_analysis(record: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Dic
                 radius_m, budget, currency, target_customer,
                 latitude, longitude, demand_score, competition_score,
                 competition_intensity, budget_score, trend_score,
-                success_probability, verdict, data_source, payload_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                success_probability, verdict, data_source, payload_json, report_pdf, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record_to_store["id"],
@@ -94,10 +119,10 @@ def save_analysis(record: Dict[str, Any], db_path: str = DEFAULT_DB_PATH) -> Dic
                 record_to_store["verdict"],
                 record_to_store["dataSource"],
                 payload_json,
+                sqlite3.Binary(report_pdf) if report_pdf is not None else None,
                 created_at,
             ),
         )
-        conn.commit()
     return record_to_store
 
 
@@ -168,6 +193,26 @@ def get_analysis(analysis_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[D
     if not row:
         return None
     return json.loads(row["payload_json"])
+
+
+def get_report_pdf(analysis_id: str, db_path: str = DEFAULT_DB_PATH) -> Optional[bytes]:
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT report_pdf FROM analyses WHERE id = ?",
+            (analysis_id,),
+        ).fetchone()
+    if not row or row["report_pdf"] is None:
+        return None
+    return bytes(row["report_pdf"])
+
+
+def save_report_pdf(analysis_id: str, report_pdf: bytes, db_path: str = DEFAULT_DB_PATH) -> bool:
+    with get_connection(db_path) as conn:
+        cursor = conn.execute(
+            "UPDATE analyses SET report_pdf = ? WHERE id = ?",
+            (sqlite3.Binary(report_pdf), analysis_id),
+        )
+        return cursor.rowcount > 0
 
 
 def delete_analysis(analysis_id: str, db_path: str = DEFAULT_DB_PATH) -> bool:
